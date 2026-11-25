@@ -67,18 +67,13 @@ class H265Decoder {
         //frameData.append(point + UnsafePointer<UInt8>.Stride(4), count: Int(naluSize))
         //Processing sps/pps
         
-        let parameterValues = parameterSet.map { data in
-            var result = [UInt8]()
-            [UInt8](data).suffix(from: 4).forEach { (value) in
-                result.append(value)
-            }
-            return result
-        }
-
-        
-        let parameterSetPointers = parameterValues.compactMap { $0.withUnsafeBufferPointer{$0}.baseAddress}
-        
-        let sizes = parameterValues.map{$0.count}
+        // Each parameter set's bytes in storage of its own that stays put: a pointer taken out of
+        // withUnsafeBufferPointer is no longer valid once that closure returns, so Core Media
+        // read freed memory and the iPad's drawing didn't decode ("Description creation failed
+        // with error -12712"; found by Ecamm's test app, 25 Nov 2026)
+        let parameterValues = parameterSet.map { NSData(data: Data($0.dropFirst(4))) }
+        let parameterSetPointers = parameterValues.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        let sizes = parameterValues.map { $0.length }
         
         /**
          Set decoding parameters according to sps pps
@@ -90,7 +85,11 @@ class H265Decoder {
          param _decodeDesc Decoder description
          return status
          */
-        let descriptionState = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: parameterSetPointers.count, parameterSetPointers: parameterSetPointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &decodeDesc)
+        // Kept alive until Core Media's done with the pointers: optimized builds can let them go
+        // after their last use in Swift
+        let descriptionState = withExtendedLifetime(parameterValues) {
+            CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: kCFAllocatorDefault, parameterSetCount: parameterSetPointers.count, parameterSetPointers: parameterSetPointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &decodeDesc)
+        }
         if descriptionState != noErr {
             // error reference (I'm getting 12714) https://www.osstatus.com/search/results?platform=all&framework=all
             // -12714 = kCMFormatDescriptionBridgeError_InvalidSerializedSampleDescription

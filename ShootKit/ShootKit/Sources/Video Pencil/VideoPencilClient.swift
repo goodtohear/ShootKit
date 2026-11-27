@@ -44,6 +44,8 @@ import CoreImage
 
     /// A connection over the direct link failed: the next goes through the router
     var directLinkFailed = false
+    /// The newest connection that got going
+    weak var readyConnection: NWConnection?
 
     /// Connected over the direct Wi-Fi link (AWDL), not through the router
     var isOnDirectLink: Bool {
@@ -127,9 +129,16 @@ import CoreImage
         }
         let connection = NWConnection(to: networkBrowserResult.endpoint, using: parameters)
 
-        connection.stateUpdateHandler = handleConnectionStateChanges
+        // Each connection's own changes: a shared handler read `self.connection`, so the old
+        // connection's cancellation, coming after a new one was made, cleared the new one and its
+        // ready was dropped (Video Pencil asked for video and none came)
+        connection.stateUpdateHandler = { [weak self, weak connection] newState in
+            guard let self, let connection else { return }
+            self.handleConnectionStateChanges(newState: newState, of: connection)
+        }
         
-        connection.viabilityUpdateHandler = { isViable in
+        connection.viabilityUpdateHandler = { [weak connection] isViable in
+            guard let connection, connection === self.connection else { return }
             if !isViable{
                 self.log(message: "Connection viability lost, attempt reconnection", color: .systemRed)
                 self.tryReconnecting()
@@ -145,10 +154,17 @@ import CoreImage
         }
         awaitNextMessage()
     }
-    func handleConnectionStateChanges(newState: NWConnection.State){
-        guard let connection = connection else { return }
+    func handleConnectionStateChanges(newState: NWConnection.State, of connection: NWConnection){
+        // One that's been replaced: only its own end matters, and that's had
+        let isCurrent = connection === self.connection
+        if !isCurrent, case .cancelled = newState {
+            log(message: "Earlier Video Pencil connection cancelled", color: .systemOrange)
+            return
+        }
+        guard isCurrent else { return }
         switch(newState){
         case .ready:
+            readyConnection = connection
             log(message: "Video Pencil connection ready over \(connection.currentPath?.availableInterfaces.map(\.name).joined(separator: ", ") ?? "?"), awaiting message", color: .systemMint)
             if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true, acceptsPlayoutDelay: true)) {
                 let message = NWProtocolFramer.Message(videoMessageType: .capabilities)
@@ -162,8 +178,9 @@ import CoreImage
             awaitNextMessage()
         case .failed(let error):
             log(message: "Video Pencil connection failed: " + error.localizedDescription, color: .systemRed)
-            // Through the router next time
-            if connection.parameters.requiredInterface != nil {
+            // Through the router next time, if the direct link never got going. One that worked
+            // and broke (Video Pencil restarting) tries it again
+            if connection.parameters.requiredInterface != nil, readyConnection !== connection {
                 directLinkFailed = true
             }
             tryReconnecting()
@@ -182,7 +199,10 @@ import CoreImage
             stopPacing()
             stopReportingFrameTiming()
             DispatchQueue.main.async {
-                self.connection = nil
+                // Unless a new one's been made since
+                if self.connection === connection {
+                    self.connection = nil
+                }
                 self.delegate?.videoPencilDidDisconnect(self)
             }
         default: // preparing

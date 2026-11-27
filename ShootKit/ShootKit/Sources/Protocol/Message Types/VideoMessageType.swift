@@ -23,6 +23,7 @@ enum VideoMessageType: UInt32 {
     case streamDeckAvailable = 12
     case videoFrameWithHeader = 17 // 4-byte header length, JSON VideoFrameHeader, then the compressed frame
     case capabilities = 18 // JSON PeerCapabilities, sent by both ends after the existing handshake
+    case playoutDelay = 20 // JSON PlayoutDelaySetting: how long we hold Video Pencil's drawing frames, both ways
 }
 
 /// What this end of the connection is able to receive.
@@ -30,6 +31,16 @@ enum VideoMessageType: UInt32 {
 struct PeerCapabilities: Codable {
     /// True if this peer can decode `videoFrameWithHeader` messages.
     var acceptsVideoFrameHeaders: Bool?
+    /// True if this peer lets Video Pencil set its playout delay (`playoutDelay`).
+    var acceptsPlayoutDelay: Bool?
+}
+
+/// Video Pencil tunes our playout delay from the iPad (Cuetinuity has the same). We send our
+/// delay and frame timing a couple of times a second; Video Pencil sends a delay to try.
+struct PlayoutDelaySetting: Codable {
+    var seconds: TimeInterval
+    /// From us: the clock map and frame counts, worded as CueCam's, for Video Pencil's debug overlay
+    var frameTimingDescription: String?
 }
 
 struct VideoFrameHeader: Codable {

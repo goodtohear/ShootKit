@@ -26,11 +26,54 @@ final class RemoteClockMap {
     /// Each is too large by however long that frame spent in transit, so the smallest is the most accurate.
     private var recentClockOffsetMeasurements: [TimeInterval] = []
     private var estimatedClockOffset: TimeInterval?
+    /// Guards the state above: frames arrive on the network queue, the status is read for Video Pencil's debug overlay.
+    private let stateLock = NSLock()
+    private var latestClockOffsetMeasurement: TimeInterval?
+    private var latestTimeBetweenArrivalAndDisplay: TimeInterval?
+
+    /// A snapshot of the clock map's settings and current state (the same as CueCam's), for Video Pencil's debug overlay.
+    struct Status {
+        let playoutDelay: TimeInterval
+        let clockOffsetMeasurementsToKeep: Int
+        let warmUpFrameCount: Int
+        let maximumDecreasePerFrame: TimeInterval
+        let maximumIncreasePerFrame: TimeInterval
+        let numberOfMeasurementsHeld: Int
+        let isWarmingUp: Bool
+        /// Receiver host clock minus sender clock, as currently estimated. Nil before the first timed frame.
+        let estimatedClockOffset: TimeInterval?
+        /// How far the newest frame's measurement is above the estimate: that frame's extra transit time.
+        let latestMeasurementAboveEstimate: TimeInterval?
+        /// The same figure for the least delayed frame still in the window.
+        let leastDelayedRecentMeasurementAboveEstimate: TimeInterval?
+        /// How long before its display time the newest frame arrived. Negative means it arrived late.
+        let latestTimeBetweenArrivalAndDisplay: TimeInterval?
+    }
+
+    var status: Status {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let estimate = estimatedClockOffset
+        return Status(
+            playoutDelay: playoutDelay,
+            clockOffsetMeasurementsToKeep: clockOffsetMeasurementsToKeep,
+            warmUpFrameCount: warmUpFrameCount,
+            maximumDecreasePerFrame: maximumDecreasePerFrame,
+            maximumIncreasePerFrame: maximumIncreasePerFrame,
+            numberOfMeasurementsHeld: recentClockOffsetMeasurements.count,
+            isWarmingUp: recentClockOffsetMeasurements.count < warmUpFrameCount,
+            estimatedClockOffset: estimate,
+            latestMeasurementAboveEstimate: estimate.flatMap { estimate in latestClockOffsetMeasurement.map { $0 - estimate } },
+            leastDelayedRecentMeasurementAboveEstimate: estimate.flatMap { estimate in recentClockOffsetMeasurements.min().map { $0 - estimate } },
+            latestTimeBetweenArrivalAndDisplay: latestTimeBetweenArrivalAndDisplay
+        )
+    }
 
     /// Returns the receiver host-clock time at which the frame should be displayed.
     func displayHostTime(forSenderPresentationTimeStamp senderPresentationTimeStamp: CMTime,
                          arrivalHostTime: CMTime = CMClockGetTime(CMClockGetHostTimeClock())) -> CMTime {
+        stateLock.lock(); defer { stateLock.unlock() }
         let clockOffsetMeasurement = arrivalHostTime.seconds - senderPresentationTimeStamp.seconds
+        latestClockOffsetMeasurement = clockOffsetMeasurement
         // A frame can only beat the estimate by its transit time's jitter. Far more than that, and
         // the sender's clock has jumped forward (its timestamps restarted): the estimate's slow
         // fall would take a long time to absorb it, holding every frame back by the jump
@@ -61,6 +104,7 @@ final class RemoteClockMap {
         estimatedClockOffset = updatedEstimate
 
         let displayTime = senderPresentationTimeStamp.seconds + updatedEstimate + playoutDelay
+        latestTimeBetweenArrivalAndDisplay = displayTime - arrivalHostTime.seconds
         return CMTime(seconds: displayTime, preferredTimescale: 1_000_000_000)
     }
 }

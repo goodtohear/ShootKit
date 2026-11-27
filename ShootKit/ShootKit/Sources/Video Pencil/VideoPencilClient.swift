@@ -129,11 +129,12 @@ import CoreImage
         switch(newState){
         case .ready:
             log(message: "Video Pencil connection ready, awaiting message", color: .systemMint)
-            if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true)) {
+            if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true, acceptsPlayoutDelay: true)) {
                 let message = NWProtocolFramer.Message(videoMessageType: .capabilities)
                 let context = NWConnection.ContentContext(identifier: "capabilities", metadata: [message])
                 connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
             }
+            startReportingFrameTiming()
             DispatchQueue.main.async {
                 self.delegate?.videoPencilDidConnect(self)
             }
@@ -149,6 +150,7 @@ import CoreImage
             // guaranteed to be final
             log(message: "Video Pencil connection cancelled \(connection.endpoint.debugDescription)", color: .systemRed)
             stopPacing()
+            stopReportingFrameTiming()
             DispatchQueue.main.async {
                 self.connection = nil
                 self.delegate?.videoPencilDidDisconnect(self)
@@ -212,11 +214,17 @@ import CoreImage
                     // received pencil layer
                     self.decode(frame: frame)
                 case .videoFrameWithHeader:
+                    self.isReceivingTimedFrames = true
                     self.createDecoderIfNeeded()
                     self.decoder?.decodeFrameWithHeader(frame)
                 case .capabilities:
                     self.capabilitiesReceivedFromPeer = try? JSONDecoder().decode(PeerCapabilities.self, from: frame)
-                    
+
+                case .playoutDelay:
+                    if let setting = try? JSONDecoder().decode(PlayoutDelaySetting.self, from: frame) {
+                        self.apply(playoutDelaySetting: setting)
+                    }
+
                 case .invalid, .cameraAvailable, .handshake:
                     break
                 default:
@@ -252,7 +260,78 @@ import CoreImage
         if decoder == nil {
             decoder = H265Decoder(width: 1920, height: 1080, callbackQueue: queue)
             decoder?.delegate = self
+            decoder?.remoteClockMap.playoutDelay = playoutDelay
         }
+    }
+
+    /// How long each drawing frame waits after its mapped draw time before it's shown, in
+    /// seconds. Video Pencil's debug overlay can change it from the iPad while you watch: once
+    /// it looks right, set that value here in your code
+    @objc public var playoutDelay: TimeInterval = 0.070 {
+        didSet { queue.async { self.decoder?.remoteClockMap.playoutDelay = self.playoutDelay } }
+    }
+
+    /// The clock map and frame counts, in the same words as CueCam's debug panel
+    var frameTimingDescription: String {
+        guard isReceivingTimedFrames, let decoder else {
+            return "Frames: untimed (Video Pencil is not including timestamps)"
+        }
+        func milliseconds(_ interval: TimeInterval?) -> String {
+            guard let interval else { return "–" }
+            return String(format: "%+.1f ms", interval * 1000)
+        }
+        let clockMap = decoder.remoteClockMap.status
+        let schedule = frameSchedule.status
+        let estimatedClockOffset = clockMap.estimatedClockOffset.map { String(format: "%.3f s", $0) } ?? "–"
+        return """
+        Frames: timed (paced by timestamp)
+        Clock map
+          playout delay                      \(milliseconds(clockMap.playoutDelay))
+          estimated clock offset             \(estimatedClockOffset)\(clockMap.isWarmingUp ? "  (warming up)" : "")
+          newest frame vs estimate           \(milliseconds(clockMap.latestMeasurementAboveEstimate))
+          least delayed recent vs estimate   \(milliseconds(clockMap.leastDelayedRecentMeasurementAboveEstimate))  (\(clockMap.numberOfMeasurementsHeld) of \(clockMap.clockOffsetMeasurementsToKeep) held)
+          newest frame arrived               \(milliseconds(clockMap.latestTimeBetweenArrivalAndDisplay)) before its display time
+          estimate may fall                  \(milliseconds(clockMap.maximumDecreasePerFrame)) per frame
+          estimate may rise                  \(milliseconds(clockMap.maximumIncreasePerFrame)) per frame
+          warm-up                            first \(clockMap.warmUpFrameCount) frames
+        Frames
+          reached the schedule               \(schedule.framesAdded)
+          shown                              \(schedule.framesShown)
+          skipped as late                    \(schedule.framesSkipped)
+          waiting now                        \(schedule.framesWaiting)
+        """
+    }
+    var isReceivingTimedFrames = false
+
+    /// Sends Video Pencil our delay and frame timing twice a second while connected
+    var frameTimingReportTimer: DispatchSourceTimer?
+    func startReportingFrameTiming() {
+        frameTimingReportTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: 0.5)
+        timer.setEventHandler { [weak self] in self?.sendPlayoutDelay() }
+        timer.resume()
+        frameTimingReportTimer = timer
+    }
+    func stopReportingFrameTiming() {
+        frameTimingReportTimer?.cancel()
+        frameTimingReportTimer = nil
+    }
+
+    // on `queue`
+    func apply(playoutDelaySetting setting: PlayoutDelaySetting) {
+        let seconds = min(max(setting.seconds, 0), 1)
+        log(message: "Video Pencil set the playout delay to \(Int(seconds * 1000)) ms", color: .systemOrange)
+        playoutDelay = seconds
+    }
+
+    /// Tells Video Pencil our delay and how the frames are doing, for its debug overlay
+    func sendPlayoutDelay() {
+        let setting = PlayoutDelaySetting(seconds: playoutDelay, frameTimingDescription: frameTimingDescription)
+        guard let connection, let data = try? JSONEncoder().encode(setting) else { return }
+        let message = NWProtocolFramer.Message(videoMessageType: .playoutDelay)
+        let context = NWConnection.ContentContext(identifier: "playoutDelay", metadata: [message])
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
     }
     func decode(frame: Data){
         createDecoderIfNeeded()
@@ -308,6 +387,7 @@ import CoreImage
         encoder = nil
         decoder = nil
         stopPacing()
+        stopReportingFrameTiming()
     }
 }
 

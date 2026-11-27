@@ -41,7 +41,15 @@ import CoreImage
     let bonjourBrowser = ShootKit.nwBrowser(for: .videoPencilApp)
     
     var hasSentParameterSet = false
-    
+
+    /// A connection over the direct link failed: the next goes through the router
+    var directLinkFailed = false
+
+    /// Connected over the direct Wi-Fi link (AWDL), not through the router
+    var isOnDirectLink: Bool {
+        connection?.currentPath?.availableInterfaces.contains { $0.name.hasPrefix("awdl") } == true
+    }
+
     public var hasConnection: Bool{
         connection != nil
     }
@@ -69,6 +77,12 @@ import CoreImage
                     self.log(message: "Video Pencil endpoint disappeared, cancelling connection", color: .red)
                     self.connection?.cancel()
                     self.stop()
+                } else if !self.isOnDirectLink, let result = newResults.first(where: { $0.endpoint == connection.endpoint }), ShootKit.directLink(of: result) != nil {
+                    // Through the router, and the iPad's offered over the direct link again:
+                    // back onto it
+                    self.log(message: "Video Pencil offered over the direct link again, moving onto it", color: .systemMint)
+                    self.directLinkFailed = false
+                    self.connectTo_iPad(at: result)
                 }
             }else{
                 if let result = newResults.first {
@@ -104,7 +118,14 @@ import CoreImage
             connection = nil
         }
         log(message: "Attempt to connect to Video Pencil at \(networkBrowserResult) port \(networkBrowserResult.metadata)", color: .systemMint)
-        let connection = NWConnection(to: networkBrowserResult.endpoint, using: ShootKit.applicationServiceParameters())
+        let parameters = ShootKit.applicationServiceParameters(peerToPeer: true)
+        // The direct link when the iPad's offered over it, unless it's just failed: then
+        // through the router, till the iPad's offered over it afresh
+        if !directLinkFailed, let directLink = ShootKit.directLink(of: networkBrowserResult) {
+            parameters.requiredInterface = directLink
+            log(message: "Connecting to Video Pencil over the direct link (\(directLink.name))", color: .systemMint)
+        }
+        let connection = NWConnection(to: networkBrowserResult.endpoint, using: parameters)
 
         connection.stateUpdateHandler = handleConnectionStateChanges
         
@@ -128,7 +149,7 @@ import CoreImage
         guard let connection = connection else { return }
         switch(newState){
         case .ready:
-            log(message: "Video Pencil connection ready, awaiting message", color: .systemMint)
+            log(message: "Video Pencil connection ready over \(connection.currentPath?.availableInterfaces.map(\.name).joined(separator: ", ") ?? "?"), awaiting message", color: .systemMint)
             if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true, acceptsPlayoutDelay: true)) {
                 let message = NWProtocolFramer.Message(videoMessageType: .capabilities)
                 let context = NWConnection.ContentContext(identifier: "capabilities", metadata: [message])
@@ -141,11 +162,20 @@ import CoreImage
             awaitNextMessage()
         case .failed(let error):
             log(message: "Video Pencil connection failed: " + error.localizedDescription, color: .systemRed)
+            // Through the router next time
+            if connection.parameters.requiredInterface != nil {
+                directLinkFailed = true
+            }
             tryReconnecting()
         case .preparing:
             log(message: "Preparing connection to Video Pencil... \(connection.parameters)", color: .systemMint)
         case .waiting(let error):
             log(message: "Waiting for Video Pencil connection: \(error.localizedDescription)", color: .orange)
+            // Held to a direct link it can't have: through the router instead
+            if connection.parameters.requiredInterface != nil {
+                directLinkFailed = true
+                tryReconnecting()
+            }
         case .cancelled:
             // guaranteed to be final
             log(message: "Video Pencil connection cancelled \(connection.endpoint.debugDescription)", color: .systemRed)

@@ -24,6 +24,11 @@ Add to Bonjour Services (Info.plist)
  _shoot_receiver._tcp
  ```
 
+### Network
+From 1.2.0, `VideoPencilClient` sends its video over the direct Wi-Fi link to the iPad (AWDL, the link Sidecar and AirDrop use) whenever the iPad is offered over it, and through the router only when it isn't. Through the router, the iPad's picture stalled for hundreds of milliseconds at a time; over the direct link it plays at the full frame rate. Nothing to set up.
+
+For the smoothest picture, keep the Mac and iPad on a 5 GHz network, ideally on channel 44 or 149 (on 2.4 GHz, channel 6). The direct link shares the Mac's Wi-Fi radio, and on another channel it spends short spells away from it.
+
 ## VideoPencilClient
 The [Video Pencil](https://videopencil.com?ct=ShootKit) client lets you:
 1. Send a video feed to the iPad

@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'ShootKit'
-  s.version          = '1.2.0'
+  s.version          = '1.3.0'
   s.summary          = 'Talk to Shoot cameras and Video Pencil from your Mac app.'
   s.description      = <<-DESC
     ShootKit provides a Swift and Objective-C API for integrating Shoot camera

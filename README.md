@@ -29,6 +29,8 @@ From 1.2.0, `VideoPencilClient` sends its video over the direct Wi-Fi link to th
 
 For the smoothest picture, keep the Mac and iPad on a 5 GHz network, ideally on channel 44 or 149 (on 2.4 GHz, channel 6). The direct link shares the Mac's Wi-Fi radio, and on another channel it spends short spells away from it.
 
+From 1.3.0, the picture starts straight away (its first keyframe used to be dropped, leaving a second without a picture at every connection), and a Video Pencil that asks for keyframes when it needs one gets one a minute instead of one a second, in both directions. Keyframes were many times the size of a frame, and each one held up the frames behind it.
+
 ## VideoPencilClient
 The [Video Pencil](https://videopencil.com?ct=ShootKit) client lets you:
 1. Send a video feed to the iPad

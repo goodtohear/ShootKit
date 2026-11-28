@@ -45,6 +45,24 @@ import CoreImage
     /// When to ask Video Pencil for a keyframe of the drawing; on `queue`
     var drawingKeyFrameAsk = KeyFrameAsk()
 
+    /// How far behind Video Pencil is, by the frames waiting to send and the frames it hasn't
+    /// confirmed: frames are skipped while it is, so after a stall on the Wi-Fi it catches up
+    /// at once instead of being sent every frame it missed (CueCam does the same). Behind
+    /// `lagLock`, as frames come from the app's thread and confirmations on `queue`
+    private var framesWaitingToSend = FramesWaiting()
+    private var frameLag = FrameLag()
+    private let lagLock = NSLock()
+    private func withLag<T>(_ body: (inout FramesWaiting, inout FrameLag) -> T) -> T {
+        lagLock.lock()
+        defer {
+            lagLock.unlock()
+        }
+        return body(&framesWaitingToSend, &frameLag)
+    }
+    private static var now: Double {
+        CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    }
+
     /// A connection over the direct link failed: the next goes through the router
     var directLinkFailed = false
     /// The newest connection that got going
@@ -131,6 +149,12 @@ import CoreImage
             log(message: "Connecting to Video Pencil over the direct link (\(directLink.name))", color: .systemMint)
         }
         let connection = NWConnection(to: networkBrowserResult.endpoint, using: parameters)
+        // Nothing waiting or owed on a new connection: frames stuck on the last one would hold
+        // the count up and every frame would be skipped
+        withLag { waiting, lag in
+            lag = FrameLag()
+            waiting.newConnection()
+        }
 
         // Each connection's own changes: a shared handler read `self.connection`, so the old
         // connection's cancellation, coming after a new one was made, cleared the new one and its
@@ -285,6 +309,13 @@ import CoreImage
                     self.log(message: "Video Pencil asked for a keyframe", color: .systemOrange)
                     self.encoder?.requestKeyFrame()
 
+                case .videoFrameConfirmed:
+                    // The frame's timestamp on the iPad's clock (nanoseconds)
+                    let onIPad = ((((try? JSONSerialization.jsonObject(with: frame)) as? [String: Any])?["intArguments"] as? [Int])?.first).map { Double($0) / 1_000_000_000 }
+                    self.withLag { _, lag in
+                        lag.confirmed(at: Self.now, onIPad: onIPad)
+                    }
+
                 case .invalid, .cameraAvailable, .handshake:
                     break
                 default:
@@ -406,14 +437,24 @@ import CoreImage
               let encoder = encoder,
               connection.state == .ready
         else { return }
-        
+        // Video Pencil's behind: skip this frame rather than add to the queue
+        let skips = withLag { waiting, lag in
+            waiting.isFull || lag.skips(at: Self.now)
+        }
+        guard !skips else { return }
+
+        // From its own corner: rendering to a pixel buffer starts at (0, 0), so a picture placed
+        // anywhere else would come out shifted or black (as CueCam found)
+        let image = image.transformed(by: .init(translationX: -image.extent.minX, y: -image.extent.minY))
         var pixelBuffer: CVPixelBuffer?
         let minDimension = min(image.extent.height, image.extent.width)
         if minDimension > 1080{
             // scale it down
             let scale = 1080 / minDimension
             let scaled = image.transformed(by: .init(scaleX: scale, y: scale))
-            if let current = scaledReferencePixelBuffer, CVPixelBufferGetWidth(current) == Int(image.extent.width), CVPixelBufferGetHeight(current) == Int(image.extent.height){
+            // Kept while the scaled size stays the same (it was checked against the unscaled
+            // size, so a new buffer was made every frame)
+            if let current = scaledReferencePixelBuffer, CVPixelBufferGetWidth(current) == Int(scaled.extent.width), CVPixelBufferGetHeight(current) == Int(scaled.extent.height){
                 
             }else{
                 scaledReferencePixelBuffer = CIImage.createPixelBuffer(width: Int(scaled.extent.width), height: Int(scaled.extent.height))
@@ -526,7 +567,14 @@ extension VideoPencilClient: H265EncoderDelegate{
         let message = NWProtocolFramer.Message(videoMessageType: messageType)
         let context = NWConnection.ContentContext(identifier: "videoFrame", metadata: [message])
 //        log(message: "Sending everything in one go", color: .systemGreen)
+        let sentOn = withLag { waiting, lag in
+            lag.sent(presentationTime: presentationTimeStamp.seconds)
+            return waiting.queued()
+        }
         connection.send(content: payload, contentContext: context, isComplete: true, completion: .contentProcessed({ [weak self] error in
+            self?.withLag { waiting, _ in
+                waiting.sent(on: sentOn)
+            }
             if let error = error {
                 self?.log(message: "Error sending encoded video:" + error.debugDescription, color: .red)
 
@@ -607,5 +655,104 @@ extension VideoPencilClient: H265DecoderDelegate{
         let context = NWConnection.ContentContext(identifier: "requestKeyFrame", metadata: [message])
         // A byte: a message without content isn't read
         connection.send(content: Data([1]), contentContext: context, isComplete: true, completion: .idempotent)
+    }
+}
+
+/// Encoded frames handed to a connection and not yet sent, counted for the connection they
+/// were sent on (CueCam has the same)
+struct FramesWaiting {
+    private(set) var connection = 0
+    private(set) var count = 0
+    /// More than this waiting and a frame is skipped: a few frames' slack for a bump
+    static let most = 3
+
+    var isFull: Bool {
+        count > Self.most
+    }
+
+    /// A new connection starts with none waiting
+    @discardableResult
+    mutating func newConnection() -> Int {
+        connection += 1
+        count = 0
+        return connection
+    }
+
+    /// The connection it went on
+    mutating func queued() -> Int {
+        count += 1
+        return connection
+    }
+
+    mutating func sent(on connection: Int) {
+        guard connection == self.connection else { return }
+        count -= 1
+    }
+}
+
+/// How far behind Video Pencil is, by the frames it hasn't confirmed yet (CueCam has the same).
+/// Video Pencil confirms a frame once it's decoded; a send counts as done once the network has
+/// it, so without this frames pile up behind a stall and the picture falls behind.
+///
+/// Each frame's timestamp is kept as it's sent. The iPad confirms in order, with the frame's
+/// timestamp on its own clock, which moves as the Mac's does: the gap between two
+/// confirmations is the gap between the frames they confirm. Frames passed over in that gap
+/// were decoded without being shown (too late, a newer one behind them) and are never
+/// confirmed, so they're let go then.
+struct FrameLag {
+    /// More unconfirmed than this and frames are skipped till it catches up: a second's worth
+    static let most = 30
+    /// No confirmation for this long while behind: the frames it owes are let go, so ones it
+    /// never confirmed don't stop the feed for good
+    static let patience: Double = 1
+    /// How near a frame's timestamp must be to the one worked out from the confirmation: under
+    /// half a frame at 60 frames a second
+    static let tolerance: Double = 0.008
+    /// No more kept than this: an older Video Pencil confirms nothing
+    static let kept = 600
+
+    /// The timestamps of frames sent and not confirmed, oldest first
+    private var unconfirmed: [Double] = []
+    private var lastConfirmation: Double?
+    /// The last confirmed frame's timestamp, the Mac's and the iPad's
+    private var lastConfirmed: (sent: Double, onIPad: Double)?
+
+    var behind: Int {
+        unconfirmed.count
+    }
+
+    mutating func sent(presentationTime: Double) {
+        unconfirmed.append(presentationTime)
+        if unconfirmed.count > Self.kept {
+            unconfirmed.removeFirst(unconfirmed.count - Self.kept)
+        }
+    }
+
+    /// `onIPad`: the frame's timestamp on the iPad's clock, nil from a Video Pencil that
+    /// doesn't send it (the oldest unconfirmed frame is taken to be the one confirmed then)
+    mutating func confirmed(at time: Double, onIPad: Double? = nil) {
+        lastConfirmation = time
+        guard !unconfirmed.isEmpty else { return }
+        if let onIPad, let lastConfirmed {
+            let expected = lastConfirmed.sent + (onIPad - lastConfirmed.onIPad)
+            // The frames before it, not confirmed in their turn, won't be. Unless that's most of
+            // them (the iPad's clock jumped): then it's taken in order
+            let passedOver = unconfirmed.prefix { $0 < expected - Self.tolerance }.count
+            if passedOver < unconfirmed.count, abs(unconfirmed[passedOver] - expected) <= Self.tolerance {
+                unconfirmed.removeFirst(passedOver)
+            }
+        }
+        let sent = unconfirmed.removeFirst()
+        lastConfirmed = onIPad.map { (sent, $0) }
+    }
+
+    mutating func skips(at time: Double) -> Bool {
+        // An older Video Pencil confirms nothing
+        guard let lastConfirmation, behind > Self.most else { return false }
+        if time - lastConfirmation >= Self.patience {
+            unconfirmed.removeAll()
+            return false
+        }
+        return true
     }
 }

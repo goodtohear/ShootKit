@@ -21,6 +21,7 @@ enum VideoMessageType: UInt32 {
 //    case version = 10
     case beatSheetAvailable = 11
     case streamDeckAvailable = 12
+    case videoFrameConfirmed = 16 // JSON BasicControlMessage from Video Pencil once it's decoded a frame, the frame's timestamp on its clock (nanoseconds) in intArguments
     case videoFrameWithHeader = 17 // 4-byte header length, JSON VideoFrameHeader, then the compressed frame
     case capabilities = 18 // JSON PeerCapabilities, sent by both ends after the existing handshake
     case playoutDelay = 20 // JSON PlayoutDelaySetting: how long we hold Video Pencil's drawing frames, both ways

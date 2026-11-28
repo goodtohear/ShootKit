@@ -15,8 +15,19 @@ class VideoPencilState: NSObject, ObservableObject{
     
     var videoPencilClient: VideoPencilClient?
     var cameraSource: CameraSource?
-    var latestCameraFrame: CIImage?
-    var latestDrawingFrame: CIImage?
+    /// Set on `queue` and read by the view on the main thread, so behind a lock: without it the
+    /// view read a frame as it was being replaced and crashed in -[CIImage extent] (28 Nov)
+    var latestCameraFrame: CIImage? {
+        get { framesLock.withLock { cameraFrame } }
+        set { framesLock.withLock { cameraFrame = newValue } }
+    }
+    var latestDrawingFrame: CIImage? {
+        get { framesLock.withLock { drawingFrame } }
+        set { framesLock.withLock { drawingFrame = newValue } }
+    }
+    private var cameraFrame: CIImage?
+    private var drawingFrame: CIImage?
+    private let framesLock = NSLock()
     var cameraBuffers = BufferSource()
     let queue = DispatchQueue(label: "VideoPencilState", qos: .userInitiated)
     

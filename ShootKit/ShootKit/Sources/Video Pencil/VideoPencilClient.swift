@@ -40,7 +40,10 @@ import CoreImage
     
     let bonjourBrowser = ShootKit.nwBrowser(for: .videoPencilApp)
     
-    var hasSentParameterSet = false
+    /// The encoder's parameters are on their way to Video Pencil, so its frames can follow
+    var parameterSetQueued = false
+    /// When to ask Video Pencil for a keyframe of the drawing; on `queue`
+    var drawingKeyFrameAsk = KeyFrameAsk()
 
     /// A connection over the direct link failed: the next goes through the router
     var directLinkFailed = false
@@ -166,7 +169,7 @@ import CoreImage
         case .ready:
             readyConnection = connection
             log(message: "Video Pencil connection ready over \(connection.currentPath?.availableInterfaces.map(\.name).joined(separator: ", ") ?? "?"), awaiting message", color: .systemMint)
-            if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true, acceptsPlayoutDelay: true)) {
+            if let data = try? JSONEncoder().encode(PeerCapabilities(acceptsVideoFrameHeaders: true, acceptsPlayoutDelay: true, sendsKeyFramesOnRequest: true, requestsKeyFrames: true)) {
                 let message = NWProtocolFramer.Message(videoMessageType: .capabilities)
                 let context = NWConnection.ContentContext(identifier: "capabilities", metadata: [message])
                 connection.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
@@ -212,8 +215,11 @@ import CoreImage
     }
 
     func startVideoStream(){
-        hasSentParameterSet = false
-        encoder = H265Encoder(width: 1920, height: 1080, bitRate: encoderBitRate, fps: 30, callbackQueue: queue)
+        parameterSetQueued = false
+        // A Video Pencil that asks for keyframes when it needs one gets one a minute, not one
+        // a second: over TCP no encoded frame is lost
+        let keyFrameInterval = capabilitiesReceivedFromPeer?.requestsKeyFrames == true ? 60 * 30 : 30
+        encoder = H265Encoder(width: 1920, height: 1080, bitRate: encoderBitRate, fps: 30, keyFrameInterval: keyFrameInterval, callbackQueue: queue)
         encoder?.delegate = self
     }
     
@@ -274,6 +280,10 @@ import CoreImage
                     if let setting = try? JSONDecoder().decode(PlayoutDelaySetting.self, from: frame) {
                         self.apply(playoutDelaySetting: setting)
                     }
+
+                case .requestKeyFrame:
+                    self.log(message: "Video Pencil asked for a keyframe", color: .systemOrange)
+                    self.encoder?.requestKeyFrame()
 
                 case .invalid, .cameraAvailable, .handshake:
                     break
@@ -472,7 +482,7 @@ extension CIImage{
 
 extension VideoPencilClient: H265EncoderDelegate{
     func videoEncoderDidExtractParameterSet(_ encoder: H265Encoder, parameterSet frames: [Data]) {
-        guard let connection = connection else { return }
+        guard let connection = connection, encoder === self.encoder else { return }
         log(message: "Sending encoder parameters to Video Pencil: \(frames.map{$0})", color: .blue)
         
         let message = NWProtocolFramer.Message(videoMessageType: .hevcParameterSet)
@@ -480,19 +490,24 @@ extension VideoPencilClient: H265EncoderDelegate{
         let parameterSet = H265ParameterSet(parameters: frames)
         let data = try! JSONEncoder().encode(parameterSet)
         
+        // Frames may follow as soon as it's queued: the connection keeps them in order. Waiting
+        // till it was sent dropped the first keyframe, which came straight after, so nothing
+        // decoded till the next one (CueCam, 28 Nov)
+        parameterSetQueued = true
         connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed({ [weak self] error in
             if let error = error {
                 self?.log(message: "Error sending frame " + error.debugDescription, color: .red)
-            }else{
-                self?.hasSentParameterSet = true
             }
         }))
     }
     func videoEncoderDidYieldVideoData(_ encoder: H265Encoder, compressedVideo data: Data, presentationTimeStamp: CMTime) {
-        guard let connection = connection, hasSentParameterSet else {
+        guard let connection = connection, parameterSetQueued else {
             log("VideoPencilClient Ignoring frame, no keyframe received yet", color: .orange)
             return
         }
+        // Only the current encoder's: one replaced by a second stream request can still have
+        // frames on their way, which would follow the new encoder's parameters and not decode
+        guard encoder === self.encoder else { return }
         guard data.underestimatedCount > 0 else {
             log(message: "Skipped sending nil data", color: .yellow)
             return
@@ -540,6 +555,7 @@ extension VideoPencilClient: H265DecoderDelegate{
     
     // on `queue`
     func videoDecoderDidDecodePixelBuffer(_ decoder: H265Decoder, pixelBuffer: CVPixelBuffer, presentationTimeStamp: CMTime, presentationDuration: CMTime) {
+        drawingKeyFrameAsk.decoded()
         // Timed frames (Video Pencil 2.1 and later) carry their display time on this Mac's host
         // clock: they wait for it. Untimed ones, from older versions, go straight out
         guard pacesReceivedFrames, presentationTimeStamp.isValid else {
@@ -582,7 +598,14 @@ extension VideoPencilClient: H265DecoderDelegate{
         }
     }
     
+    /// A drawing frame that wouldn't decode: the ones after it can't either, so Video Pencil's
+    /// asked for a keyframe, as it only sends one a minute otherwise
     func videoDecoder(_ decoder: H265Decoder, failedWith error: OSStatus) {
-        // handle error
+        guard capabilitiesReceivedFromPeer?.sendsKeyFramesOnRequest == true, drawingKeyFrameAsk.asks(), let connection else { return }
+        log(message: "Asking Video Pencil for a keyframe of the drawing", color: .systemOrange)
+        let message = NWProtocolFramer.Message(videoMessageType: .requestKeyFrame)
+        let context = NWConnection.ContentContext(identifier: "requestKeyFrame", metadata: [message])
+        // A byte: a message without content isn't read
+        connection.send(content: Data([1]), contentContext: context, isComplete: true, completion: .idempotent)
     }
 }

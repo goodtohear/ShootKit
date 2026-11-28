@@ -38,8 +38,20 @@ class H265Encoder {
     var encodeSession:VTCompressionSession?
     var encodeCallBack:VTCompressionOutputCallback?
     var codecType: CMVideoCodecType
-    
-    init(codecType: CMVideoCodecType = kCMVideoCodecType_HEVC, width:Int32, height:Int32, bitRate : Int32?, fps: Int32?, callbackQueue: DispatchQueue) {
+    /// Frames between keyframes: a receiver that asks for a keyframe when it needs one can have
+    /// them far apart
+    let keyFrameInterval: Int
+
+    /// The next frame's a keyframe: the receiver's decoder can't go on without one
+    private var keyFrameWanted = false
+    private let keyFrameWantedLock = NSLock()
+
+    func requestKeyFrame() {
+        keyFrameWantedLock.withLock { keyFrameWanted = true }
+    }
+
+    init(codecType: CMVideoCodecType = kCMVideoCodecType_HEVC, width:Int32, height:Int32, bitRate : Int32?, fps: Int32?, keyFrameInterval: Int = 30, callbackQueue: DispatchQueue) {
+        self.keyFrameInterval = keyFrameInterval
         self.codecType = codecType
         self.width = width
         self.height = height
@@ -84,7 +96,7 @@ class H265Encoder {
         //Set whether to generate B frames (because B frames are not necessary when decoding, B frames can be discarded)
         VTSessionSetProperty(encodeSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         //Set key frame interval
-        var frameInterval = 30
+        var frameInterval = keyFrameInterval
         let number = CFNumberCreate(kCFAllocatorDefault, CFNumberType.intType, &frameInterval)
         VTSessionSetProperty(encodeSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: number)
         
@@ -191,7 +203,12 @@ class H265Encoder {
         encodeQueue.async {[weak self] in
             guard let self = self, let encodeSession = self.encodeSession else { return }
             var flags: VTEncodeInfoFlags = VTEncodeInfoFlags()
-            let state = VTCompressionSessionEncodeFrame(encodeSession, imageBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, duration: duration, frameProperties: nil, sourceFrameRefcon: nil, infoFlagsOut: &flags)
+            let forceKeyFrame = self.keyFrameWantedLock.withLock {
+                defer { self.keyFrameWanted = false }
+                return self.keyFrameWanted
+            }
+            let frameProperties = forceKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+            let state = VTCompressionSessionEncodeFrame(encodeSession, imageBuffer: pixelBuffer, presentationTimeStamp: presentationTimeStamp, duration: duration, frameProperties: frameProperties, sourceFrameRefcon: nil, infoFlagsOut: &flags)
             if state != noErr{
                 callBackQueue.async{
                     self.delegate?.log(message: "encode failure \(OSErrorCodeDescription(state))", color: .red)

@@ -24,6 +24,7 @@ enum VideoMessageType: UInt32 {
     case videoFrameWithHeader = 17 // 4-byte header length, JSON VideoFrameHeader, then the compressed frame
     case capabilities = 18 // JSON PeerCapabilities, sent by both ends after the existing handshake
     case playoutDelay = 20 // JSON PlayoutDelaySetting: how long we hold Video Pencil's drawing frames, both ways
+    case requestKeyFrame = 21 // one byte, as a message without content isn't read: the receiver's decoder can't go on, so the next frame's a keyframe (to a peer that `sendsKeyFramesOnRequest`)
 }
 
 /// What this end of the connection is able to receive.
@@ -33,6 +34,35 @@ struct PeerCapabilities: Codable {
     var acceptsVideoFrameHeaders: Bool?
     /// True if this peer lets Video Pencil set its playout delay (`playoutDelay`).
     var acceptsPlayoutDelay: Bool?
+    /// True if this peer makes its next frame a keyframe on `requestKeyFrame`.
+    var sendsKeyFramesOnRequest: Bool?
+    /// True if this peer asks for a keyframe when its decoder can't go on, so the sender needn't
+    /// send one every second: over TCP no encoded frame is lost, and a keyframe is many times a
+    /// frame (Cuetinuity has the same)
+    var requestsKeyFrames: Bool?
+}
+
+/// When to ask the other end for a keyframe (Cuetinuity has the same): at the first frame that
+/// won't decode, again if they still won't after so many more (the ask or the keyframe went
+/// astray), and afresh after a good frame; not at every one
+struct KeyFrameAsk {
+    static let askAgainAfter = 30
+
+    private var failuresSinceAsking: Int?
+
+    /// A frame wouldn't decode: whether to ask now
+    mutating func asks() -> Bool {
+        guard let failures = failuresSinceAsking, failures + 1 < Self.askAgainAfter else {
+            failuresSinceAsking = 0
+            return true
+        }
+        failuresSinceAsking = failures + 1
+        return false
+    }
+
+    mutating func decoded() {
+        failuresSinceAsking = nil
+    }
 }
 
 /// Video Pencil tunes our playout delay from the iPad (Cuetinuity has the same). We send our

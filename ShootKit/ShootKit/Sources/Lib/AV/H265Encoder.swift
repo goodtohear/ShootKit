@@ -74,7 +74,10 @@ class H265Encoder {
         // Pencil, made the same way, took 116–176% CPU in VTEncoderXPCService (8 Dec 2026). Not
         // the low-latency (rtvc) encoders: with the hardware taken they were made, then refused
         // every frame (-12915)
-        let refcon = UnsafeMutableRawPointer(Unmanaged.passRetained(self).toOpaque())
+        // Not retained: retained and never released, no encoder was ever freed, so `deinit` never
+        // closed its hardware session, and each restart left one open until the hardware had
+        // none left (CueCam 4, 8 Dec 2026: the Mac locked up as a stream went to the CPU)
+        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         func makeSession(_ specification: [CFString: Any]?) -> OSStatus {
             VTCompressionSessionCreate(
                 allocator: kCFAllocatorDefault,

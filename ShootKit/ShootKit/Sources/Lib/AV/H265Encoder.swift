@@ -69,11 +69,11 @@ class H265Encoder {
             delegate?.log(message: "HEVC hardware encoding not supported on this device", color: .systemRed)
             return
         }
-        // The hardware's real-time encoder, required as the session's made. Left unasked, macOS
-        // can give the software encoder: CueCam 4's stream to Video Pencil, made the same way,
-        // took 116–176% CPU in VTEncoderXPCService (8 Dec 2026). On macOS 27 requiring hardware
-        // finds no encoder (-12903) unless low-latency rate control is asked for too, which
-        // gives the h264.rtvc and hevc.rtvc encoders. Refused, it falls back and says so
+        // The hardware encoder, required as the session's made; refused, the one macOS gives, and
+        // it says so. Unasked, macOS can give the software encoder: CueCam 4's stream to Video
+        // Pencil, made the same way, took 116–176% CPU in VTEncoderXPCService (8 Dec 2026). Not
+        // the low-latency (rtvc) encoders: with the hardware taken they were made, then refused
+        // every frame (-12915)
         let refcon = UnsafeMutableRawPointer(Unmanaged.passRetained(self).toOpaque())
         func makeSession(_ specification: [CFString: Any]?) -> OSStatus {
             VTCompressionSessionCreate(
@@ -86,10 +86,7 @@ class H265Encoder {
                 refcon: refcon,
                 compressionSessionOut: &self.encodeSession)
         }
-        var state = makeSession([
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
-            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true
-        ])
+        var state = makeSession([kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true])
         isUsingHardware = state == noErr
         if !isUsingHardware {
             delegate?.log(message: "No hardware encoder for \(width)×\(height): encoding in software", color: .systemRed)

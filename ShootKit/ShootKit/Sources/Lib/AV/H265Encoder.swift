@@ -69,19 +69,33 @@ class H265Encoder {
             delegate?.log(message: "HEVC hardware encoding not supported on this device", color: .systemRed)
             return
         }
-        //create VTCompressionSession
-        let state = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: width, height: height, codecType: codecType,
-            encoderSpecification: nil,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: encodeCallBack ,
-            refcon:
-//                unsafeBitCast(self, to: UnsafeMutableRawPointer.self),
-                 UnsafeMutableRawPointer(Unmanaged.passRetained(self).toOpaque()),
-            compressionSessionOut: &self.encodeSession)
-        
+        // The hardware's real-time encoder, required as the session's made. Left unasked, macOS
+        // can give the software encoder: CueCam 4's stream to Video Pencil, made the same way,
+        // took 116–176% CPU in VTEncoderXPCService (8 Dec 2026). On macOS 27 requiring hardware
+        // finds no encoder (-12903) unless low-latency rate control is asked for too, which
+        // gives the h264.rtvc and hevc.rtvc encoders. Refused, it falls back and says so
+        let refcon = UnsafeMutableRawPointer(Unmanaged.passRetained(self).toOpaque())
+        func makeSession(_ specification: [CFString: Any]?) -> OSStatus {
+            VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: width, height: height, codecType: codecType,
+                encoderSpecification: specification as CFDictionary?,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: encodeCallBack,
+                refcon: refcon,
+                compressionSessionOut: &self.encodeSession)
+        }
+        var state = makeSession([
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true
+        ])
+        isUsingHardware = state == noErr
+        if !isUsingHardware {
+            delegate?.log(message: "No hardware encoder for \(width)×\(height): encoding in software", color: .systemRed)
+            state = makeSession(nil)
+        }
+
         if state != noErr {
             delegate?.log(message: "create VTCompressionSession failed", color: .systemRed)
             return
@@ -114,15 +128,10 @@ class H265Encoder {
         let bitRatesLimit :CFArray = [bitRate * 2,1] as CFArray
         VTSessionSetProperty(encodeSession, key: kVTCompressionPropertyKey_DataRateLimits, value: bitRatesLimit)
         
-        VTSessionSetProperty(encodeSession, key: kVTVideoEncoderList_IsHardwareAccelerated, value: kCFBooleanTrue)
-//        
-        if #available(macOS 11.3, *) {
-            VTSessionSetProperty(encodeSession, key: kVTVideoEncoderSpecification_EnableLowLatencyRateControl, value: kCFBooleanTrue)
-        }
-        
-//        VTSessionSetProperty(encodeSession, key: kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, value: kCFBooleanTrue)
-        
     }
+
+    /// Whether the session's on the hardware encoder: it was made requiring it
+    public private(set) var isUsingHardware = false
     
     private func setCallBack()  {
         //Coding complete callback
